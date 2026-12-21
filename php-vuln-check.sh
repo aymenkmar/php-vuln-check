@@ -218,6 +218,35 @@ scan_live_workers() {
   done
 }
 
+extract_bare_ver() {
+  echo "$1" | sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p'
+}
+
+# $1 = branch (e.g. 8.2) -> prints the apt candidate's bare X.Y.Z, or nothing
+apt_candidate_for_branch() {
+  br="$1"
+  for pkg in "php${br}-common" "php${br}-cli" "php${br}-fpm"; do
+    cand="$(apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/{print $2; exit}')"
+    if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then
+      bare="$(extract_bare_ver "$cand")"
+      [ -n "$bare" ] && { echo "$bare|$cand"; return; }
+    fi
+  done
+}
+
+# $1 = branch, $2 = dnf|yum -> prints the candidate's bare X.Y.Z, or nothing
+dnf_candidate_for_branch() {
+  br="$1"; pm="$2"
+  for pkg in "php${br}-common" "php${br}-cli" "php${br}-fpm"; do
+    line="$($pm list --showduplicates "$pkg" 2>/dev/null | tail -n 1)"
+    full="$(echo "$line" | awk '{print $2}')"
+    if [ -n "$full" ]; then
+      bare="$(extract_bare_ver "$full")"
+      [ -n "$bare" ] && { echo "$bare|$full"; return; }
+    fi
+  done
+}
+
 print_mitigations() {
   echo "${BOLD}Interim mitigations (only if you cannot upgrade right now):${RST}"
   echo "  - Wave 2 / CVE-2026-129289 (PHP-FPM FastCGI request smuggling): only"
@@ -238,9 +267,41 @@ print_mitigations() {
 
 print_remediation() {
   echo "${BOLD}Remediation - run manually, nothing below was executed by this script:${RST}"
+
+  # branches that actually have an official fix (i.e. not EOL) - these are
+  # the only ones we build an upgrade command for
+  upgrade_branches=""
+  for br in $VULN_BRANCHES; do
+    fixes="$(branch_fixes "$br")"
+    [ -z "$fixes" ] && continue
+    upgrade_branches="$upgrade_branches $br"
+  done
+
   if command -v apt-get >/dev/null 2>&1; then
     echo "  sudo apt-get update"
-    echo "  sudo apt-get install --only-upgrade -y 'php*'"
+    echo
+    for br in $upgrade_branches; do
+      set -- $(branch_fixes "$br"); f3=$3
+      info="$(apt_candidate_for_branch "$br")"
+      bare="${info%%|*}"; full="${info#*|}"
+      if [ -n "$bare" ]; then
+        if ver_lt "$bare" "$f3"; then
+          echo "  php${br}: apt candidate is $full - does NOT include the fix yet"
+          echo "            (need $f3+). Not published for this host/repo yet -"
+          echo "            re-run 'sudo apt-get update' and re-check later."
+        else
+          echo "  php${br}: will upgrade to $full (bare $bare, meets the $f3+ fix)"
+        fi
+      else
+        echo "  php${br}: could not determine the apt candidate version"
+      fi
+    done
+    echo
+    if [ -n "$upgrade_branches" ]; then
+      printf "  sudo apt-get install --only-upgrade -y"
+      for br in $upgrade_branches; do printf " 'php%s-*'" "$br"; done
+      printf '\n'
+    fi
     for br in $VULN_BRANCHES; do
       svc="php${br}-fpm"
       if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -q "^${svc}\.service"; then
@@ -252,7 +313,30 @@ print_remediation() {
     fi
   elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
     pm="dnf"; command -v dnf >/dev/null 2>&1 || pm="yum"
-    echo "  sudo $pm upgrade -y 'php*'"
+    for br in $upgrade_branches; do
+      set -- $(branch_fixes "$br"); f3=$3
+      info="$(dnf_candidate_for_branch "$br" "$pm")"
+      bare="${info%%|*}"; full="${info#*|}"
+      if [ -n "$bare" ]; then
+        if ver_lt "$bare" "$f3"; then
+          echo "  php${br}: $pm candidate is $full - does NOT include the fix yet"
+          echo "            (need $f3+). On RHEL/CentOS-family hosts the AppStream"
+          echo "            module stream can stay behind indefinitely - verify"
+          echo "            against your distro's own CVE/errata tracker, not just"
+          echo "            whether a newer build exists."
+        else
+          echo "  php${br}: will upgrade to $full (bare $bare, meets the $f3+ fix)"
+        fi
+      else
+        echo "  php${br}: could not determine the $pm candidate version"
+      fi
+    done
+    echo
+    if [ -n "$upgrade_branches" ]; then
+      printf "  sudo %s upgrade -y" "$pm"
+      for br in $upgrade_branches; do printf " 'php%s-*'" "$br"; done
+      printf '\n'
+    fi
     for br in $VULN_BRANCHES; do
       for svc in "php${br}-fpm" "php-fpm"; do
         if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -q "^${svc}\.service"; then
