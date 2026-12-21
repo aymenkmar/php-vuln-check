@@ -33,6 +33,12 @@
 
 set -u
 
+# Force C locale for every command below: several distros (notably French
+# installs - confirmed on a real host where "Candidate:" is printed as
+# "Candidat :") localize apt/dpkg/dnf output, which silently breaks the
+# English-string parsing used for candidate-version lookups further down.
+export LC_ALL=C LANG=C
+
 RED=""; YEL=""; GRN=""; BOLD=""; RST=""
 if [ -t 1 ]; then
   RED='\033[31m'; YEL='\033[33m'; GRN='\033[32m'; BOLD='\033[1m'; RST='\033[0m'
