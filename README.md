@@ -36,8 +36,12 @@ automatically.
 curl -fsSL https://raw.githubusercontent.com/aymenkmar/php-vuln-check/master/php-vuln-check.sh | sudo sh
 ```
 
-Exit codes: `0` all patched, `1` vulnerable or EOL/no-fix found, `2` version
-undetermined, `3` no PHP found or non-Linux host.
+Exit codes: `0` all patched (including EOL branches confirmed/likely patched
+via a distro backport), `1` vulnerable or EOL/no-fix found, `2` version
+undetermined, `3` no PHP found or non-Linux host. The final `RESULT:` line
+breaks down every PHP branch found individually (e.g.
+`RESULT: LIKELY_PATCHED (php8.2:PATCHED php8.1:EOL_LIKELY_PATCHED)`), since
+one host commonly runs several branches side by side with different status.
 
 ## Fixed versions this script checks against
 
@@ -48,10 +52,35 @@ undetermined, `3` no PHP found or non-Linux host.
 | 8.4 | 8.4.27 | 8.4.28 | 8.4.29 |
 | 8.5 | 8.5.12 | 8.5.13 | 8.5.14 |
 | 8.6 | n/a (didn't exist yet) | 8.6.0 | 8.6.1 |
-| 8.1 and older | **EOL — no official fix for any wave**, migrate to 8.2+ | | |
+| 8.1 and older | **EOL upstream — php.net ships no official fix**, see below | | |
 
 PHP 8.2 itself reaches end-of-life for security support on 2026-12-31 — this
 is likely its last upstream security release.
+
+## EOL branches (8.1 and older): checking for a distro backport
+
+Upstream php.net truly ships nothing for EOL branches, but distro packagers
+(Sury, Canonical/Ubuntu, Debian, etc.) routinely keep backporting CVE fixes
+into EOL branches on their own, independent of upstream — this is normal,
+established practice (e.g. Debian LTS), not a one-off. An EOL install is
+reported as `EOL_LIKELY_PATCHED` instead of a flat `EOL_NO_FIX`/`VULNERABLE`
+when the script finds evidence of this, with two tiers of confidence:
+
+1. **Changelog-confirmed (strongest).** The script reads the installed
+   package's own `changelog.Debian.gz`
+   (`/usr/share/doc/phpX.Y-common/changelog.Debian.gz`) and checks whether
+   it explicitly lists one of this wave's CVE IDs as backported. This is a
+   first-party, on-host fact — whichever packager maintains the installed
+   build (Sury, Canonical, Debian, ...) ships this file and tags each
+   security fix by CVE ID in it. Reported as "CONFIRMED patched".
+2. **Revision-floor fallback (weaker).** If no changelog file is present,
+   the script instead compares the installed Sury-style package revision
+   (e.g. `8.1.34-20`) against a revision floor sourced from a third-party
+   advisory, **not independently confirmed** against Sury's own changelog.
+   Reported as "likely already patched... verify yourself".
+
+If neither check finds anything, the branch stays `EOL_NO_FIX` and the only
+real fix is migrating to a supported branch (8.2+).
 
 ## Interim mitigations (if you can't upgrade immediately)
 
@@ -70,15 +99,23 @@ is likely its last upstream security release.
 
 - Containerized PHP (Docker/Kubernetes) is not scanned — run the script
   inside the container/pod separately.
-- Distro-backported point releases are trusted at face value (same approach
-  used for the PHP2Shell wave) — PHP's Sury/Debian/RHEL builds reliably bump
-  the real upstream version number for these CVEs, unlike e.g. nginx, which
-  needs changelog-level inspection.
+- Distro-backported point releases on supported branches (8.2+) are trusted
+  at face value (same approach used for the PHP2Shell wave) — Sury/Debian/
+  RHEL builds reliably bump the real upstream version number for these
+  CVEs, unlike e.g. nginx, which needs changelog-level inspection.
+- Remi-repo RHEL-family hosts (versioned PHP collections under
+  `/opt/remi/phpXY/`, package names like `php84-php-fpm` instead of
+  `php8.4-fpm`) are not recognized by the apt/dnf candidate-version or
+  restart-command logic yet — only host-level PHP via the Sury/Debian or
+  stock-distro naming convention is covered so far.
 
 ## Testing
 
 Classification logic was unit-tested against every branch/threshold
 combination, and the full scan path (CLI, FPM binary, live-worker including
 the "upgraded but not restarted" stale-binary case) was verified end-to-end
-on a disposable Ubuntu 24.04 VM with php8.1 (EOL)/php8.2/php8.4 installed
-side by side.
+on disposable Ubuntu 24.04/22.04 VMs with multiple PHP branches installed
+side by side, covering: a Sury-sourced EOL branch with changelog-confirmed
+and revision-floor-only patch detection, a stock-Ubuntu-archive EOL branch
+(different upstream versioning scheme entirely) also changelog-confirmed,
+and the not-yet-patched / mixed-branch-on-one-host reporting path.

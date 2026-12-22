@@ -402,19 +402,29 @@ find_changelog_for_branch() {
 # Deliberately uncached: classify() calls this from inside a `$(...)`
 # subshell, so any cache written there would never be visible to the main
 # shell anyway - recomputing is cheap (one zcat/grep or dpkg-query).
+#
+# IMPORTANT: the changelog check runs regardless of the installed version
+# string, NOT only when it matches Sury's known final EOL release. Ubuntu's
+# own archive-maintained PHP (distinct from both upstream php.net and Sury)
+# keeps its upstream version frozen forever (e.g. "8.1.2" on 22.04, bumping
+# only the "-1ubuntuX.YY" suffix as Canonical backports fixes) - it ships
+# the exact same changelog.Debian.gz mechanism, so gating on a Sury-specific
+# version string would skip the strongest check entirely on those hosts
+# (confirmed missed on a real stock-Ubuntu-archive host, mercure-storage,
+# 2026-12-22, before this fix).
 eol_patch_status_for_branch() {
   br="$1"; ver="$2"
-  final="$(eol_final_upstream "$br")"
   result="NO:nodata"
-  if [ -n "$final" ] && [ "$ver" = "$final" ]; then
-    cl="$(find_changelog_for_branch "$br")"
-    if [ -n "$cl" ]; then
-      if zcat "$cl" 2>/dev/null | grep -qE 'CVE-2026-(151113|150630|151070|150691|128988)'; then
-        result="LIKELY_PATCHED:changelog"
-      else
-        result="NO:changelog"
-      fi
+  cl="$(find_changelog_for_branch "$br")"
+  if [ -n "$cl" ]; then
+    if zcat "$cl" 2>/dev/null | grep -qE 'CVE-2026-(151113|150630|151070|150691|128988)'; then
+      result="LIKELY_PATCHED:changelog"
     else
+      result="NO:changelog"
+    fi
+  else
+    final="$(eol_final_upstream "$br")"
+    if [ -n "$final" ] && [ "$ver" = "$final" ]; then
       floor="$(eol_patched_revision "$br")"
       if [ -n "$floor" ]; then
         inst_rev=""
@@ -458,7 +468,9 @@ print_eol_branch_note() {
     LIKELY_PATCHED:changelog)
       echo "            CONFIRMED patched - this host's own installed package"
       echo "            changelog (changelog.Debian.gz) explicitly lists one of"
-      echo "            the Dec-2026 wave-3 CVE fixes as backported by Sury."
+      echo "            the Dec-2026 wave-3 CVE fixes as backported by your"
+      echo "            distro's own packager (Sury, Canonical/Ubuntu, Debian,"
+      echo "            etc. - whichever maintains the package actually installed)."
       ;;
     LIKELY_PATCHED:revision)
       floor="$(eol_patched_revision "$br")"; final="$(eol_final_upstream "$br")"
@@ -470,7 +482,8 @@ print_eol_branch_note() {
     NO:changelog)
       echo "            NOT yet patched - this host's own installed package"
       echo "            changelog does not yet list the Dec-2026 wave-3 fix."
-      echo "            Upgrading below should pick it up once Sury publishes it."
+      echo "            Upgrading below should pick it up once your distro's"
+      echo "            packager publishes it."
       ;;
     NO:revision)
       floor="$(eol_patched_revision "$br")"; final="$(eol_final_upstream "$br")"
