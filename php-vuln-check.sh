@@ -24,12 +24,15 @@
 # EOL branches (pre-8.2) get no official upstream fix, but Sury
 # (packages.sury.org) has a track record of independently backporting CVE
 # fixes into EOL branches via packaging-only patches (same upstream X.Y.Z,
-# higher distro revision suffix) - confirmed for the Oct-2026 wave. The
-# remediation section checks the installed package's distro revision against
-# a third-party-claimed floor for the Dec-2026 wave where available; this is
-# NOT independently confirmed against Sury's own changelog, so treat it as a
-# strong signal, not a certainty - always double-check your distro's own
-# changelog before trusting it alone.
+# higher distro revision suffix) - confirmed for the Oct-2026 wave, and for
+# the Dec-2026 wave this script checks for directly: Sury's own installed
+# package changelog (/usr/share/doc/phpX.Y-*/changelog.Debian.gz) lists the
+# exact CVE IDs it backports per revision, so when that file is present and
+# names one of this wave's CVEs, that is a first-party, on-host confirmation
+# - not a guess. Only when that changelog is unavailable does the script
+# fall back to comparing the installed revision against a third-party-claimed
+# floor, which is a weaker, unverified signal. Branches classified this way
+# print as EOL_LIKELY_PATCHED, distinct from a genuinely unpatched EOL_NO_FIX.
 #
 # This script does NOT exploit anything and does NOT modify anything. It
 # only runs `php -v` / `php-fpm -v` (or the equivalent already-resolved
@@ -39,7 +42,8 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/aymenkmar/php-vuln-check/master/php-vuln-check.sh | sudo sh
 #
-# Exit codes: 0 all patched, 1 vulnerable/EOL-no-fix found, 2 unknown, 3 no PHP found / not applicable
+# Exit codes: 0 all patched (or EOL-likely-patched via distro backport),
+#             1 vulnerable/EOL-no-fix found, 2 unknown, 3 no PHP found / not applicable
 
 set -u
 
@@ -49,14 +53,20 @@ set -u
 # English-string parsing used for candidate-version lookups further down.
 export LC_ALL=C LANG=C
 
-RED=""; YEL=""; GRN=""; BOLD=""; RST=""
+RED=""; YEL=""; GRN=""; CYN=""; BOLD=""; RST=""
 if [ -t 1 ]; then
-  RED='\033[31m'; YEL='\033[33m'; GRN='\033[32m'; BOLD='\033[1m'; RST='\033[0m'
+  RED='\033[31m'; YEL='\033[33m'; GRN='\033[32m'; CYN='\033[36m'; BOLD='\033[1m'; RST='\033[0m'
 fi
 
 FOUND_PATHS=""
 SEEN_LIVE=""
 VULN_BRANCHES=""
+# branch:version pairs for EOL branches, e.g. "8.1:8.1.34" - set from
+# report_install() (runs in the main shell) rather than from inside
+# classify() (runs inside a `$(...)` subshell, so its own variable writes
+# never reach the parent shell - print_remediation() needs this to recheck
+# the real installed version, not just assume the branch's final release).
+EOL_BRANCH_VER=""
 OVERALL="PATCHED"
 ANY_FOUND=0
 
@@ -95,7 +105,11 @@ classify() {
   br="$(branch_of "$ver")"
   fixes="$(branch_fixes "$br")"
   if [ -z "$fixes" ]; then
-    echo "EOL_NO_FIX -"
+    pstatus="$(eol_patch_status_for_branch "$br" "$ver")"
+    case "$pstatus" in
+      LIKELY_PATCHED:*) echo "EOL_LIKELY_PATCHED -" ;;
+      *) echo "EOL_NO_FIX -" ;;
+    esac
     return
   fi
   set -- $fixes
@@ -131,6 +145,7 @@ worse() {
     *VULNERABLE*) echo VULNERABLE ;;
     *EOL_NO_FIX*) echo EOL_NO_FIX ;;
     *UNKNOWN*) echo UNKNOWN ;;
+    *EOL_LIKELY_PATCHED*) echo EOL_LIKELY_PATCHED ;;
     *) echo PATCHED ;;
   esac
 }
@@ -148,17 +163,28 @@ report_install() {
   case "$status" in
     VULNERABLE) col="$RED" ;;
     EOL_NO_FIX) col="$YEL" ;;
+    EOL_LIKELY_PATCHED) col="$CYN" ;;
     *) col="$GRN" ;;
   esac
   printf "${col}%-11s${RST} %-16s php=%-9s %s%s\n" "$status" "$kind" "$ver" "$path" "$extra"
   OVERALL="$(worse "$OVERALL" "$status")"
-  if [ "$status" = "VULNERABLE" ] || [ "$status" = "EOL_NO_FIX" ]; then
-    br="$(branch_of "$ver")"
-    case " $VULN_BRANCHES " in
-      *" $br "*) ;;
-      *) VULN_BRANCHES="$VULN_BRANCHES $br" ;;
-    esac
-  fi
+  case "$status" in
+    VULNERABLE|EOL_NO_FIX|EOL_LIKELY_PATCHED)
+      br="$(branch_of "$ver")"
+      case " $VULN_BRANCHES " in
+        *" $br "*) ;;
+        *) VULN_BRANCHES="$VULN_BRANCHES $br" ;;
+      esac
+      case "$status" in
+        EOL_NO_FIX|EOL_LIKELY_PATCHED)
+          case " $EOL_BRANCH_VER " in
+            *" ${br}:"*) ;;
+            *) EOL_BRANCH_VER="$EOL_BRANCH_VER ${br}:${ver}" ;;
+          esac
+          ;;
+      esac
+      ;;
+  esac
 }
 
 scan_cli() {
@@ -329,6 +355,108 @@ dnf_installed_revision_for_branch() {
   done
 }
 
+# $1 = branch -> path to the installed package's own Debian changelog, or
+# nothing. This is the strongest available signal: Sury's changelog lists
+# the exact CVE IDs each revision backports, shipped on-disk with the
+# package itself - not a third-party claim.
+find_changelog_for_branch() {
+  br="$1"
+  for pkg in "php${br}-common" "php${br}-cli" "php${br}-fpm" "php${br}"; do
+    for f in "/usr/share/doc/${pkg}/changelog.Debian.gz" "/usr/share/doc/${pkg}/changelog.gz"; do
+      [ -f "$f" ] && { echo "$f"; return; }
+    done
+  done
+}
+
+# $1 = branch, $2 = installed bare X.Y.Z version -> prints "STATE:REASON"
+# STATE is LIKELY_PATCHED or NO. REASON is changelog, revision, or nodata.
+# Deliberately uncached: classify() calls this from inside a `$(...)`
+# subshell, so any cache written there would never be visible to the main
+# shell anyway - recomputing is cheap (one zcat/grep or dpkg-query).
+eol_patch_status_for_branch() {
+  br="$1"; ver="$2"
+  final="$(eol_final_upstream "$br")"
+  result="NO:nodata"
+  if [ -n "$final" ] && [ "$ver" = "$final" ]; then
+    cl="$(find_changelog_for_branch "$br")"
+    if [ -n "$cl" ]; then
+      if zcat "$cl" 2>/dev/null | grep -qE 'CVE-2026-(151113|150630|151070|150691|128988)'; then
+        result="LIKELY_PATCHED:changelog"
+      else
+        result="NO:changelog"
+      fi
+    else
+      floor="$(eol_patched_revision "$br")"
+      if [ -n "$floor" ]; then
+        inst_rev=""
+        if command -v dpkg-query >/dev/null 2>&1; then
+          inst_rev="$(apt_installed_revision_for_branch "$br")"
+        fi
+        if [ -z "$inst_rev" ] && command -v rpm >/dev/null 2>&1; then
+          inst_rev="$(dnf_installed_revision_for_branch "$br")"
+        fi
+        if [ -n "$inst_rev" ]; then
+          if [ "$inst_rev" -ge "$floor" ] 2>/dev/null; then
+            result="LIKELY_PATCHED:revision"
+          else
+            result="NO:revision"
+          fi
+        fi
+      fi
+    fi
+  fi
+  echo "$result"
+}
+
+# $1 = branch -> prints the real installed version recorded for it during
+# scanning (set in report_install(), which runs in the main shell - see
+# EOL_BRANCH_VER's comment above), or nothing if somehow not recorded.
+installed_ver_for_branch() {
+  br="$1"
+  for tok in $EOL_BRANCH_VER; do
+    case "$tok" in "${br}:"*) echo "${tok#${br}:}"; return ;; esac
+  done
+}
+
+# prints the human-readable explanation block for one EOL branch
+print_eol_branch_note() {
+  br="$1"
+  ver="$(installed_ver_for_branch "$br")"
+  pstatus="$(eol_patch_status_for_branch "$br" "$ver")"
+  state="${pstatus%%:*}"; reason="${pstatus#*:}"
+  echo "  php${br}: EOL upstream (php.net ships no official release for this branch)."
+  case "$state:$reason" in
+    LIKELY_PATCHED:changelog)
+      echo "            CONFIRMED patched - this host's own installed package"
+      echo "            changelog (changelog.Debian.gz) explicitly lists one of"
+      echo "            the Dec-2026 wave-3 CVE fixes as backported by Sury."
+      ;;
+    LIKELY_PATCHED:revision)
+      floor="$(eol_patched_revision "$br")"; final="$(eol_final_upstream "$br")"
+      echo "            Likely already patched - no on-host changelog was found to"
+      echo "            confirm it directly, but the installed revision meets a"
+      echo "            third-party-claimed floor (${final}-${floor}+, NOT"
+      echo "            independently confirmed against Sury's own changelog)."
+      ;;
+    NO:changelog)
+      echo "            NOT yet patched - this host's own installed package"
+      echo "            changelog does not yet list the Dec-2026 wave-3 fix."
+      echo "            Upgrading below should pick it up once Sury publishes it."
+      ;;
+    NO:revision)
+      floor="$(eol_patched_revision "$br")"; final="$(eol_final_upstream "$br")"
+      echo "            NOT yet patched per a third-party-claimed revision floor"
+      echo "            (${final}-${floor}+, NOT independently confirmed against"
+      echo "            Sury's own changelog). Upgrading below may pick it up."
+      ;;
+    *)
+      echo "            No distro-backport data available for this branch (no"
+      echo "            on-host changelog, no known revision floor). The only"
+      echo "            real fix is migrating to a supported branch (8.2+)."
+      ;;
+  esac
+}
+
 print_mitigations() {
   echo "${BOLD}Interim mitigations (only if you cannot upgrade right now):${RST}"
   echo "  - Wave 2 / CVE-2026-129289 (PHP-FPM FastCGI request smuggling): only"
@@ -352,20 +480,21 @@ print_remediation() {
 
   # branches that actually have an official upstream fix (not EOL)
   upgrade_branches=""
-  # EOL branches with a known Sury distro-backport revision floor (see the
-  # eol_final_upstream()/eol_patched_revision() comment above)
-  eol_backport_branches=""
-  # EOL branches with no backport data at all - genuinely nothing to check
-  eol_unknown_branches=""
+  # EOL branches with known data (changelog or revision floor) showing they
+  # are NOT yet patched - these still get an upgrade command
+  eol_upgrade_branches=""
   for br in $VULN_BRANCHES; do
     fixes="$(branch_fixes "$br")"
     if [ -n "$fixes" ]; then
       upgrade_branches="$upgrade_branches $br"
-    elif [ -n "$(eol_patched_revision "$br")" ]; then
-      eol_backport_branches="$eol_backport_branches $br"
-    else
-      eol_unknown_branches="$eol_unknown_branches $br"
+      continue
     fi
+    pstatus="$(eol_patch_status_for_branch "$br" "$(installed_ver_for_branch "$br")")"
+    case "$pstatus" in
+      LIKELY_PATCHED:*) ;;   # already fine - no upgrade command needed
+      NO:nodata) ;;          # no known mechanism to act on
+      *) eol_upgrade_branches="$eol_upgrade_branches $br" ;;
+    esac
   done
 
   if command -v apt-get >/dev/null 2>&1; then
@@ -387,32 +516,15 @@ print_remediation() {
         echo "  php${br}: could not determine the apt candidate version"
       fi
     done
-    for br in $eol_backport_branches; do
-      floor="$(eol_patched_revision "$br")"; final="$(eol_final_upstream "$br")"
-      inst_rev="$(apt_installed_revision_for_branch "$br")"
-      echo "  php${br}: EOL upstream (php.net ships no official release for this"
-      echo "            branch), but Sury has a track record of independently"
-      echo "            backporting CVE fixes into EOL branches (confirmed for the"
-      echo "            Oct-2026 wave). A third-party advisory (NOT independently"
-      echo "            confirmed against Sury's own changelog) claims the Dec-2026"
-      echo "            fix landed at distro revision ${final}-${floor}+."
-      if [ -n "$inst_rev" ]; then
-        if [ "$inst_rev" -ge "$floor" ] 2>/dev/null; then
-          echo "            Installed revision is -$inst_rev, which meets that floor -"
-          echo "            likely already patched, but verify against your distro's"
-          echo "            own changelog before relying on this alone."
-        else
-          echo "            Installed revision is -$inst_rev, below that floor -"
-          echo "            upgrading below should pick up the backport if published."
-        fi
-      else
-        echo "            Could not determine the installed package revision."
-      fi
+    for br in $VULN_BRANCHES; do
+      fixes="$(branch_fixes "$br")"
+      [ -n "$fixes" ] && continue
+      print_eol_branch_note "$br"
     done
     echo
-    if [ -n "$upgrade_branches$eol_backport_branches" ]; then
+    if [ -n "$upgrade_branches$eol_upgrade_branches" ]; then
       printf "  sudo apt-get install --only-upgrade -y"
-      for br in $upgrade_branches $eol_backport_branches; do printf " 'php%s-*'" "$br"; done
+      for br in $upgrade_branches $eol_upgrade_branches; do printf " 'php%s-*'" "$br"; done
       printf '\n'
     fi
     for br in $VULN_BRANCHES; do
@@ -444,35 +556,15 @@ print_remediation() {
         echo "  php${br}: could not determine the $pm candidate version"
       fi
     done
-    for br in $eol_backport_branches; do
-      floor="$(eol_patched_revision "$br")"; final="$(eol_final_upstream "$br")"
-      inst_rev="$(dnf_installed_revision_for_branch "$br")"
-      echo "  php${br}: EOL upstream (php.net ships no official release for this"
-      echo "            branch), but Sury has a track record of independently"
-      echo "            backporting CVE fixes into EOL branches (confirmed for the"
-      echo "            Oct-2026 wave). A third-party advisory (NOT independently"
-      echo "            confirmed against Sury's own changelog) claims the Dec-2026"
-      echo "            fix landed at distro revision ${final}-${floor}+. This table"
-      echo "            was derived from Debian/Ubuntu-style Sury packages - on a"
-      echo "            Remi-repo RHEL-family host the package names/revision scheme"
-      echo "            differ and this check may not find anything."
-      if [ -n "$inst_rev" ]; then
-        if [ "$inst_rev" -ge "$floor" ] 2>/dev/null; then
-          echo "            Installed revision is -$inst_rev, which meets that floor -"
-          echo "            likely already patched, but verify against your distro's"
-          echo "            own changelog before relying on this alone."
-        else
-          echo "            Installed revision is -$inst_rev, below that floor -"
-          echo "            upgrading below should pick up the backport if published."
-        fi
-      else
-        echo "            Could not determine the installed package revision."
-      fi
+    for br in $VULN_BRANCHES; do
+      fixes="$(branch_fixes "$br")"
+      [ -n "$fixes" ] && continue
+      print_eol_branch_note "$br"
     done
     echo
-    if [ -n "$upgrade_branches$eol_backport_branches" ]; then
+    if [ -n "$upgrade_branches$eol_upgrade_branches" ]; then
       printf "  sudo %s upgrade -y" "$pm"
-      for br in $upgrade_branches $eol_backport_branches; do printf " 'php%s-*'" "$br"; done
+      for br in $upgrade_branches $eol_upgrade_branches; do printf " 'php%s-*'" "$br"; done
       printf '\n'
     fi
     for br in $VULN_BRANCHES; do
@@ -494,17 +586,6 @@ print_remediation() {
   echo "  A package upgrade alone does NOT restart already-running php-fpm"
   echo "  workers - re-run this script afterwards and confirm no 'live-worker'"
   echo "  line still shows the old version or a '[stale: ...]' marker."
-  for br in $eol_backport_branches; do
-    echo "  NOTE: PHP $br is EOL upstream - php.net itself ships nothing for it. The"
-    echo "        revision check above is your best signal, but if you can't confirm"
-    echo "        it's patched, migrating to a supported branch (8.2+) is still the"
-    echo "        safest long-term fix."
-  done
-  for br in $eol_unknown_branches; do
-    echo "  NOTE: PHP $br is EOL - the PHP project ships no fix for these CVEs on it,"
-    echo "        and no known distro-backport data exists for this branch either."
-    echo "        The only real fix is migrating that site to a supported branch (8.2+)."
-  done
   echo
   echo "  Note: this script only checks host-level PHP (OS packages / manual"
   echo "  installs). PHP running inside a Docker container or a Kubernetes pod"
@@ -542,5 +623,6 @@ echo
 case "$OVERALL" in
   VULNERABLE|EOL_NO_FIX) echo "RESULT: VULNERABLE"; exit 1 ;;
   UNKNOWN) echo "RESULT: UNKNOWN"; exit 2 ;;
+  EOL_LIKELY_PATCHED) echo "RESULT: LIKELY_PATCHED (EOL branch(es) likely patched via distro backport - see detail above, verify if you need certainty)"; exit 0 ;;
   *) echo "RESULT: PATCHED"; exit 0 ;;
 esac
