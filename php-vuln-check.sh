@@ -67,6 +67,12 @@ VULN_BRANCHES=""
 # never reach the parent shell - print_remediation() needs this to recheck
 # the real installed version, not just assume the branch's final release).
 EOL_BRANCH_VER=""
+# distinct branches seen (insertion order) and their worst status each,
+# "br:status" pairs - used to print a per-branch RESULT breakdown, since one
+# host commonly runs several PHP branches side by side with different status.
+BRANCH_LIST=""
+BRANCH_STATUS=""
+UNKNOWN_VER_COUNT=0
 OVERALL="PATCHED"
 ANY_FOUND=0
 
@@ -150,12 +156,34 @@ worse() {
   esac
 }
 
+# $1 = branch, $2 = status -> merges into BRANCH_STATUS (worst status wins
+# if the branch was already seen via another install, e.g. cli vs live-worker)
+update_branch_status() {
+  br="$1"; status="$2"
+  old=""
+  for tok in $BRANCH_STATUS; do
+    case "$tok" in "${br}:"*) old="${tok#${br}:}" ;; esac
+  done
+  if [ -z "$old" ]; then
+    BRANCH_LIST="$BRANCH_LIST $br"
+    new="$status"
+  else
+    new="$(worse "$old" "$status")"
+  fi
+  newlist=""
+  for tok in $BRANCH_STATUS; do
+    case "$tok" in "${br}:"*) : ;; *) newlist="$newlist $tok" ;; esac
+  done
+  BRANCH_STATUS="$newlist ${br}:${new}"
+}
+
 report_install() {
   kind="$1"; path="$2"; ver="$3"; extra="$4"
   ANY_FOUND=1
   if [ -z "$ver" ]; then
     printf "${YEL}%-11s${RST} %-16s %s (could not determine version)%s\n" "UNKNOWN" "$kind" "$path" "$extra"
     OVERALL="$(worse "$OVERALL" "UNKNOWN")"
+    UNKNOWN_VER_COUNT=$((UNKNOWN_VER_COUNT + 1))
     return
   fi
   result="$(classify "$ver")"
@@ -168,9 +196,10 @@ report_install() {
   esac
   printf "${col}%-11s${RST} %-16s php=%-9s %s%s\n" "$status" "$kind" "$ver" "$path" "$extra"
   OVERALL="$(worse "$OVERALL" "$status")"
+  br="$(branch_of "$ver")"
+  update_branch_status "$br" "$status"
   case "$status" in
     VULNERABLE|EOL_NO_FIX|EOL_LIKELY_PATCHED)
-      br="$(branch_of "$ver")"
       case " $VULN_BRANCHES " in
         *" $br "*) ;;
         *) VULN_BRANCHES="$VULN_BRANCHES $br" ;;
@@ -620,9 +649,22 @@ esac
 print_remediation
 
 echo
+breakdown=""
+for br in $BRANCH_LIST; do
+  st=""
+  for tok in $BRANCH_STATUS; do
+    case "$tok" in "${br}:"*) st="${tok#${br}:}" ;; esac
+  done
+  breakdown="$breakdown php${br}:${st}"
+done
+if [ "$UNKNOWN_VER_COUNT" -gt 0 ]; then
+  breakdown="$breakdown unknown-version:${UNKNOWN_VER_COUNT}"
+fi
+breakdown="${breakdown# }"
+
 case "$OVERALL" in
-  VULNERABLE|EOL_NO_FIX) echo "RESULT: VULNERABLE"; exit 1 ;;
-  UNKNOWN) echo "RESULT: UNKNOWN"; exit 2 ;;
-  EOL_LIKELY_PATCHED) echo "RESULT: LIKELY_PATCHED (EOL branch(es) likely patched via distro backport - see detail above, verify if you need certainty)"; exit 0 ;;
-  *) echo "RESULT: PATCHED"; exit 0 ;;
+  VULNERABLE|EOL_NO_FIX) echo "RESULT: VULNERABLE ($breakdown)"; exit 1 ;;
+  UNKNOWN) echo "RESULT: UNKNOWN ($breakdown)"; exit 2 ;;
+  EOL_LIKELY_PATCHED) echo "RESULT: LIKELY_PATCHED ($breakdown) - EOL branch(es) likely patched via distro backport, verify if you need certainty"; exit 0 ;;
+  *) echo "RESULT: PATCHED ($breakdown)"; exit 0 ;;
 esac
