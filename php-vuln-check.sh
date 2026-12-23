@@ -34,10 +34,27 @@
 # floor, which is a weaker, unverified signal. Branches classified this way
 # print as EOL_LIKELY_PATCHED, distinct from a genuinely unpatched EOL_NO_FIX.
 #
+# Containerized PHP is also covered, two ways:
+#   - Any LIVE php-fpm worker anywhere on the host - including inside a
+#     Docker/Podman/containerd/Kubernetes-pod container - is still found by
+#     walking /proc, same as any other process on the node. A containerized
+#     process's /proc/<pid>/exe only resolves to a path string that exists
+#     INSIDE its own mount namespace, not on the host, so the version is
+#     read by chroot-ing into /proc/<pid>/root (which gives host-side access
+#     to that namespace's files) and running the binary from there - this
+#     needs no docker/kubectl/crictl at all, and works for any container
+#     runtime, since it's a plain /proc + chroot trick.
+#   - Containers with no live php-fpm worker right now (php-cli-only images,
+#     or fpm not started yet) are found separately via `docker`/`podman ps`
+#     + `exec`, when either CLI is present and usable as this (root) user.
+#     Raw containerd/CRI-O nodes with neither CLI installed aren't covered
+#     by this second method - only by the live-worker /proc walk above.
+#
 # This script does NOT exploit anything and does NOT modify anything. It
 # only runs `php -v` / `php-fpm -v` (or the equivalent already-resolved
-# binary) and reads /proc. It prints the exact manual remediation commands
-# at the end - nothing is executed automatically.
+# binary, on the host or inside a container via exec) and reads /proc.
+# It prints the exact manual remediation commands at the end - nothing is
+# executed automatically.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/aymenkmar/php-vuln-check/master/php-vuln-check.sh | sudo sh
@@ -72,6 +89,9 @@ EOL_BRANCH_VER=""
 # host commonly runs several PHP branches side by side with different status.
 BRANCH_LIST=""
 BRANCH_STATUS=""
+# container IDs already reported via a live-worker /proc hit - scan_containers
+# skips these so the same container's PHP isn't printed twice.
+CTR_SEEN=""
 UNKNOWN_VER_COUNT=0
 OVERALL="PATCHED"
 ANY_FOUND=0
@@ -254,6 +274,42 @@ scan_fpm_binaries() {
   done
 }
 
+# $1 = pid -> prints the 64-hex container id this process's cgroup belongs
+# to, or nothing if it isn't containerized (or the host doesn't use cgroup
+# paths that embed one, e.g. no container runtime at all). Pure /proc read,
+# no side effects - safe to call from inside a $(...) capture.
+container_id_for_pid() {
+  grep -oE '[0-9a-f]{64}' "/proc/$1/cgroup" 2>/dev/null | tail -n1
+}
+
+# $1 = pid, $2 = path inside that process's own root (its /proc/<pid>/exe
+# readlink target) -> prints the bare X.Y.Z version, or nothing. Plain
+# execve of /proc/<pid>/exe directly resolves the right INODE even across a
+# mount namespace, but then runs in the CALLER's (host's) library search
+# path - which fails with "error while loading shared libraries" for a
+# dynamically-linked binary whose libs only exist inside the container
+# (confirmed 2026-12-23 against a real php:8.1-fpm container: libonig.so.5
+# not found on the host). chroot-ing into /proc/<pid>/root first makes the
+# container's own libraries resolve, with no docker/nsenter needed.
+get_version_in_pid_root() {
+  chroot "/proc/$1/root" "$2" -v 2>/dev/null | head -n1 | sed -n 's/^PHP \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p'
+}
+
+# $1 = container id -> prints " (docker: name [image])"/" (podman: ...)" if
+# resolvable via a CLI present on this host, else nothing. Best-effort only -
+# no label does not mean the process isn't containerized.
+container_label_for_id() {
+  cid="$1"
+  for rt in docker podman; do
+    command -v "$rt" >/dev/null 2>&1 || continue
+    name="$("$rt" inspect -f '{{.Name}}' "$cid" 2>/dev/null)"
+    [ -z "$name" ] && continue
+    img="$("$rt" inspect -f '{{.Config.Image}}' "$cid" 2>/dev/null)"
+    echo " ($rt: ${name#/} [$img])"
+    return
+  done
+}
+
 # Catches the documented fleet gotcha: a package upgrade swaps the on-disk
 # binary, but already-running php-fpm master/worker processes keep serving
 # the OLD code in memory until the service is actually restarted.
@@ -269,23 +325,93 @@ scan_live_workers() {
       *) continue ;;
     esac
     linktarget="$(readlink "$pdir/exe" 2>/dev/null)"
+    [ -z "$linktarget" ] && continue
     exe="$(readlink -f "$pdir/exe" 2>/dev/null)"
-    [ -z "$exe" ] && continue
     extra=""
     case "$linktarget" in
       *"(deleted)") extra=" [stale: binary deleted from disk since this process started - upgrade applied but service never restarted]" ;;
     esac
-    key="$exe"
+
+    if [ -n "$exe" ] && [ -x "$exe" ]; then
+      key="$exe"; label="$exe"
+      ver="$(get_version "$exe")"
+    else
+      # Containerized: $linktarget only exists inside this process's OWN
+      # mount namespace, so the host can't open the resolved path string.
+      # /proc/<pid>/exe itself is a magic symlink the kernel still
+      # dereferences correctly when executed directly though - use that to
+      # get the real version instead of giving up (this is what used to
+      # report UNKNOWN - confirmed on mailcow's php-fpm container, 2026-12-22,
+      # see project memory).
+      key="pid:$pid"; label="$linktarget"
+      ver="$(get_version_in_pid_root "$pid" "$linktarget")"
+      cid="$(container_id_for_pid "$pid")"
+      if [ -n "$cid" ]; then
+        case " $CTR_SEEN " in
+          *" $cid "*) ;;
+          *) CTR_SEEN="$CTR_SEEN $cid" ;;
+        esac
+        extra="$extra [containerized$(container_label_for_id "$cid")]"
+      else
+        extra="$extra [containerized]"
+      fi
+    fi
     case " $SEEN_LIVE " in
       *" $key "*) continue ;;
     esac
     SEEN_LIVE="$SEEN_LIVE $key"
-    if [ -x "$exe" ]; then
-      ver="$(get_version "$exe")"
-    else
-      ver=""
-    fi
-    report_install "live-worker" "pid $pid -> $exe" "$ver" "$extra"
+    report_install "live-worker" "pid $pid -> $label" "$ver" "$extra"
+  done
+}
+
+# $1 = runtime (docker|podman), $2 = container id, $3 = binary name -> prints
+# the first "PHP X.Y.Z ..." line from running "$3 -v" inside that container,
+# or nothing if that binary isn't there / isn't PHP.
+container_php_version_line() {
+  "$1" exec "$2" "$3" -v </dev/null 2>/dev/null | sed -n '1{/^PHP [0-9]/p}'
+}
+
+# Covers containers that have NO live php-fpm worker right now (a php-cli-only
+# image, or fpm not started yet) - the /proc walk in scan_live_workers can't
+# see those. Needs docker or podman's CLI usable as this (root) user; a raw
+# containerd/CRI-O node with neither installed isn't covered by this part
+# (only by the live-worker /proc check above, for whatever IS running).
+scan_containers() {
+  for rt in docker podman; do
+    command -v "$rt" >/dev/null 2>&1 || continue
+    # --no-trunc: must match container_id_for_pid's full 64-hex id, or the
+    # CTR_SEEN dedup against an already-reported live-worker never matches
+    # (confirmed 2026-12-23: plain "ps -q" truncates to 12 chars and the
+    # same vuln-fpm container got reported twice).
+    ids="$("$rt" ps -q --no-trunc 2>/dev/null)"
+    [ -z "$ids" ] && continue
+    for cid in $ids; do
+      case " $CTR_SEEN " in
+        *" $cid "*) continue ;;
+      esac
+      line=""
+      for bin in php php-fpm; do
+        line="$(container_php_version_line "$rt" "$cid" "$bin")"
+        [ -n "$line" ] && break
+      done
+      if [ -z "$line" ]; then
+        # Debian/Ubuntu/Sury-packaged images commonly only ship the
+        # versioned binary name, no unversioned php/php-fpm alias.
+        for v in 8.5 8.4 8.3 8.2 8.1 8.0 7.4 7.3 7.2 7.1 7.0 5.6; do
+          for bin in "php$v" "php$v-fpm"; do
+            line="$(container_php_version_line "$rt" "$cid" "$bin")"
+            [ -n "$line" ] && break 2
+          done
+        done
+      fi
+      [ -z "$line" ] && continue
+      ver="$(echo "$line" | sed -n 's/^PHP \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+      name="$("$rt" inspect -f '{{.Name}}' "$cid" 2>/dev/null)"; name="${name#/}"
+      img="$("$rt" inspect -f '{{.Config.Image}}' "$cid" 2>/dev/null)"
+      [ -z "$name" ] && name="$cid"
+      report_install "container" "$rt:$name [$img]" "$ver" ""
+      CTR_SEEN="$CTR_SEEN $cid"
+    done
   done
 }
 
@@ -629,10 +755,15 @@ print_remediation() {
   echo "  workers - re-run this script afterwards and confirm no 'live-worker'"
   echo "  line still shows the old version or a '[stale: ...]' marker."
   echo
-  echo "  Note: this script only checks host-level PHP (OS packages / manual"
-  echo "  installs). PHP running inside a Docker container or a Kubernetes pod"
-  echo "  needs to be checked separately (run this script inside the container/"
-  echo "  pod, or exec 'php -v' there directly)."
+  echo "  Note: this also covers PHP inside containers - any live php-fpm"
+  echo "  worker is found via /proc regardless of container runtime (Docker,"
+  echo "  Podman, containerd, Kubernetes pods - no docker/kubectl/crictl"
+  echo "  needed for that part), and 'docker'/'podman ps'+'exec' additionally"
+  echo "  catch containers with no live worker right now (php-cli-only"
+  echo "  images, or fpm not started yet), when one of those CLIs is usable"
+  echo "  as this user. A raw containerd/CRI-O node with neither CLI"
+  echo "  installed, and no live fpm worker, still needs a manual check (run"
+  echo "  this script, or 'php -v', inside that container directly)."
 }
 
 echo "${BOLD}php-vuln-check${RST} - PHP2Shell / Nov-2026 / Dec-2026 CVE wave scanner"
@@ -649,6 +780,7 @@ fi
 scan_cli
 scan_fpm_binaries
 scan_live_workers
+scan_containers
 
 if [ "$ANY_FOUND" -eq 0 ]; then
   echo "RESULT: no-php-found (no php/php-fpm binaries or processes detected on this host)"

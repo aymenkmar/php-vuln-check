@@ -23,12 +23,21 @@ you exposure to all three waves at once.
   `/proc/<pid>/exe` — this catches the case where a package was upgraded but
   the service was never restarted, so the binary on disk is patched but the
   process in memory is still running the old, vulnerable code (and flags it
-  separately if the on-disk binary has since been deleted/replaced).
+  separately if the on-disk binary has since been deleted/replaced). This
+  includes workers running **inside a container** (Docker, Podman,
+  containerd, a Kubernetes pod — any runtime): the script `chroot`s into
+  `/proc/<pid>/root` to read the real version from the container's own
+  filesystem, with no `docker`/`kubectl`/`crictl` needed.
+- Containers with **no live `php-fpm` worker right now** (a PHP-CLI-only
+  image, or FPM not started yet) — via `docker`/`podman ps` + `exec`, when
+  one of those CLIs is usable as the user running the script. A raw
+  containerd/CRI-O node with neither CLI installed, and nothing currently
+  running, still needs a manual check inside that specific container.
 
 It does **not** exploit anything and does **not** change anything. The only
-commands it runs are `php[-fpm] -v` and reads under `/proc`. All remediation
-commands are printed for you to run yourself — nothing is executed
-automatically.
+commands it runs are `php[-fpm] -v` (on the host, or inside a container via
+`chroot`/`exec`) and reads under `/proc`. All remediation commands are
+printed for you to run yourself — nothing is executed automatically.
 
 ## Usage
 
@@ -97,8 +106,16 @@ real fix is migrating to a supported branch (8.2+).
 
 ## Known gaps
 
-- Containerized PHP (Docker/Kubernetes) is not scanned — run the script
-  inside the container/pod separately.
+- A container's PHP that has **no live `php-fpm` worker right now** AND is
+  on a host with neither `docker` nor `podman` usable (e.g. a bare
+  containerd/CRI-O node) isn't scanned — run the script inside that
+  container/pod separately.
+- For a containerized install, the EOL changelog/revision-floor check (see
+  below) only reads the **host's own** package database/changelog, never
+  the container's — an EOL branch found inside a container always reports
+  as `EOL_NO_FIX` unless the host happens to carry matching data, even if
+  the container's own distro packager backported a fix. Run the script
+  inside the container directly for a real answer in that case.
 - Distro-backported point releases on supported branches (8.2+) are trusted
   at face value (same approach used for the PHP2Shell wave) — Sury/Debian/
   RHEL builds reliably bump the real upstream version number for these
@@ -119,3 +136,11 @@ side by side, covering: a Sury-sourced EOL branch with changelog-confirmed
 and revision-floor-only patch detection, a stock-Ubuntu-archive EOL branch
 (different upstream versioning scheme entirely) also changelog-confirmed,
 and the not-yet-patched / mixed-branch-on-one-host reporting path.
+
+Container scanning was verified end-to-end on a disposable Ubuntu 24.04 VM
+with Docker installed, running three containers side by side: an EOL,
+vulnerable `php:8.1-fpm` (live worker), a non-EOL, already-patched
+`php:8.3-fpm` (live worker), and an EOL, vulnerable `php:7.4-cli` with no
+FPM process at all — alongside a host-level `php8.3-fpm` install, to confirm
+containerized and host-level detection don't interfere with each other and
+the same container isn't reported twice by both detection paths.
